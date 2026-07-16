@@ -145,31 +145,45 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
 	info.InitChannelMeta(c)
 
-	// 1. 确定 platform → 创建适配器 → 验证请求
+	// 1. 确定 platform。无显式模型时必须先由平台默认适配器验证请求并
+	//    设置 action，才能保持 CoverTaskActionToModelName 的原有行为。
 	platform := constant.TaskPlatform(c.GetString("platform"))
 	if platform == "" {
 		platform = GetTaskPlatform(c)
 	}
-	adaptor := GetTaskAdaptor(platform)
-	if adaptor == nil {
-		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("invalid api platform: %s", platform), "invalid_api_platform", http.StatusBadRequest)
-	}
-	adaptor.Init(info)
-	if taskErr := adaptor.ValidateRequestAndSetAction(c, info); taskErr != nil {
-		return nil, taskErr
-	}
-
-	// 2. 确定模型名称
 	modelName := info.OriginModelName
+	taskPlatform := platform
+	var adaptor channel.TaskAdaptor
 	if modelName == "" {
+		adaptor = GetTaskAdaptor(platform)
+		if adaptor == nil {
+			return nil, service.TaskErrorWrapperLocal(fmt.Errorf("invalid api platform: %s", platform), "invalid_api_platform", http.StatusBadRequest)
+		}
+		adaptor.Init(info)
+		if taskErr := adaptor.ValidateRequestAndSetAction(c, info); taskErr != nil {
+			return nil, taskErr
+		}
 		modelName = service.CoverTaskActionToModelName(platform, info.Action)
 	}
 
-	// 2.5 应用渠道的模型映射（与同步任务对齐）
+	// 2. 应用渠道模型映射，再按最终上游模型选择协议。这样公开别名可以
+	//    路由到 xAI；若无模型路径最终映射为 xAI，则用 xAI 规则二次验证。
 	info.OriginModelName = modelName
 	info.UpstreamModelName = modelName
 	if err := helper.ModelMappedHelper(c, info, nil); err != nil {
 		return nil, service.TaskErrorWrapperLocal(err, "model_mapping_failed", http.StatusBadRequest)
+	}
+	mappedAdaptor, mappedPlatform := GetTaskAdaptorForModel(platform, info.UpstreamModelName)
+	if mappedAdaptor == nil {
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("invalid api platform: %s", platform), "invalid_api_platform", http.StatusBadRequest)
+	}
+	if adaptor == nil || mappedPlatform != platform {
+		adaptor = mappedAdaptor
+		taskPlatform = mappedPlatform
+		adaptor.Init(info)
+		if taskErr := adaptor.ValidateRequestAndSetAction(c, info); taskErr != nil {
+			return nil, taskErr
+		}
 	}
 
 	// 3. 预生成公开 task ID（仅首次）
@@ -254,7 +268,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	return &TaskSubmitResult{
 		UpstreamTaskID: upstreamTaskID,
 		TaskData:       taskData,
-		Platform:       platform,
+		Platform:       taskPlatform,
 		Quota:          finalQuota,
 	}, nil
 }

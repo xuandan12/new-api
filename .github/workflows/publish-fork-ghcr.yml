@@ -1,0 +1,367 @@
+name: Publish fork image to GHCR
+
+on:
+  push:
+    branches:
+      - agent/xai-video-task
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Immutable release version (v1.0.0-rc.21-xai.N)"
+        required: true
+        type: string
+
+concurrency:
+  group: publish-fork-ghcr
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Validate immutable release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      created: ${{ steps.release.outputs.created }}
+      image: ${{ steps.release.outputs.image }}
+      sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+
+      - name: Resolve release coordinates
+        id: release
+        env:
+          REQUESTED_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || format('v1.0.0-rc.21-xai.{0}', github.run_number) }}
+        run: |
+          if [[ ! "$REQUESTED_VERSION" =~ ^v1\.0\.0-rc\.21-xai\.[1-9][0-9]*$ ]]; then
+            echo "::error::Version must match v1.0.0-rc.21-xai.N, where N is a positive integer without leading zeroes"
+            exit 1
+          fi
+
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SHA=$(git rev-parse HEAD)
+          CREATED=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Unable to resolve the full 40-character source commit"
+            exit 1
+          fi
+
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$REQUESTED_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse to overwrite immutable tags
+        env:
+          IMAGE: ${{ steps.release.outputs.image }}
+          SHA: ${{ steps.release.outputs.sha }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          for TAG in "$VERSION" "sha-$SHA" "sha-$SHA-amd64" "sha-$SHA-arm64"; do
+            set +e
+            INSPECT_OUTPUT=$(docker buildx imagetools inspect "$IMAGE:$TAG" 2>&1)
+            INSPECT_STATUS=$?
+            set -e
+
+            if [ "$INSPECT_STATUS" -eq 0 ]; then
+              echo "::error::Refusing to overwrite existing immutable tag $IMAGE:$TAG"
+              exit 1
+            fi
+
+            if ! grep -Eiq '(manifest unknown|not found|no such manifest|name unknown|404)' <<< "$INSPECT_OUTPUT"; then
+              echo "::error::Could not safely confirm that $IMAGE:$TAG is unused"
+              printf '%s\n' "$INSPECT_OUTPUT"
+              exit 1
+            fi
+
+            echo "Confirmed unused tag: $IMAGE:$TAG"
+          done
+
+  build_single_arch:
+    name: Build & push (${{ matrix.arch }}) [native]
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Write VERSION
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          printf '%s\n' "$VERSION" > VERSION
+          echo "Building $VERSION for ${{ matrix.platform }}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Recheck immutable architecture tag
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          TAG="sha-$SHA-$ARCH"
+          set +e
+          INSPECT_OUTPUT=$(docker buildx imagetools inspect "$IMAGE:$TAG" 2>&1)
+          INSPECT_STATUS=$?
+          set -e
+
+          if [ "$INSPECT_STATUS" -eq 0 ]; then
+            echo "::error::Refusing to overwrite existing immutable tag $IMAGE:$TAG"
+            exit 1
+          fi
+
+          if ! grep -Eiq '(manifest unknown|not found|no such manifest|name unknown|404)' <<< "$INSPECT_OUTPUT"; then
+            echo "::error::Could not safely confirm that $IMAGE:$TAG is unused"
+            printf '%s\n' "$INSPECT_OUTPUT"
+            exit 1
+          fi
+
+      - name: Extract OCI metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          flavor: latest=false
+          tags: type=raw,value=sha-${{ needs.prepare.outputs.sha }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.created=${{ needs.prepare.outputs.created }}
+            org.opencontainers.image.description=New API fork with xAI video task support
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=new-api
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+
+      - name: Build and push immutable architecture image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=ghcr-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ghcr-${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Save architecture digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Build did not return a valid $ARCH digest"
+            exit 1
+          fi
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > "digests/$ARCH"
+
+      - name: Upload architecture digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Record architecture digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          echo "### Architecture image ($ARCH)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE:sha-$SHA-$ARCH" >> "$GITHUB_STEP_SUMMARY"
+          echo "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  create_manifests:
+    name: Publish immutable multi-arch manifests
+    needs: [prepare, build_single_arch]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    outputs:
+      deployment_ref: ${{ steps.verify.outputs.deployment_ref }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download architecture digests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Recheck immutable manifest tags and architecture digests
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          for TAG in "$VERSION" "sha-$SHA"; do
+            set +e
+            INSPECT_OUTPUT=$(docker buildx imagetools inspect "$IMAGE:$TAG" 2>&1)
+            INSPECT_STATUS=$?
+            set -e
+
+            if [ "$INSPECT_STATUS" -eq 0 ]; then
+              echo "::error::Refusing to overwrite existing immutable tag $IMAGE:$TAG"
+              exit 1
+            fi
+
+            if ! grep -Eiq '(manifest unknown|not found|no such manifest|name unknown|404)' <<< "$INSPECT_OUTPUT"; then
+              echo "::error::Could not safely confirm that $IMAGE:$TAG is unused"
+              printf '%s\n' "$INSPECT_OUTPUT"
+              exit 1
+            fi
+          done
+
+          for ARCH in amd64 arm64; do
+            EXPECTED_DIGEST=$(tr -d '\r\n' < "digests/$ARCH")
+            if [[ ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Missing or invalid $ARCH build digest"
+              exit 1
+            fi
+
+            ARCH_INSPECT=$(docker buildx imagetools inspect "$IMAGE:sha-$SHA-$ARCH")
+            ARCH_DIGEST=$(awk '$1 == "Digest:" { print $2; exit }' <<< "$ARCH_INSPECT")
+            if [ "$ARCH_DIGEST" != "$EXPECTED_DIGEST" ]; then
+              echo "::error::$ARCH tag digest changed after the build"
+              exit 1
+            fi
+          done
+
+      - name: Create version and commit manifests
+        env:
+          CREATED: ${{ needs.prepare.outputs.created }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          AMD64_DIGEST=$(tr -d '\r\n' < digests/amd64)
+          ARM64_DIGEST=$(tr -d '\r\n' < digests/arm64)
+
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.created=$CREATED" \
+            --annotation "index:org.opencontainers.image.description=New API fork with xAI video task support" \
+            --annotation "index:org.opencontainers.image.revision=$SHA" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            --annotation "index:org.opencontainers.image.title=new-api" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            --tag "$IMAGE:$VERSION" \
+            --tag "$IMAGE:sha-$SHA" \
+            "$IMAGE@$AMD64_DIGEST" \
+            "$IMAGE@$ARM64_DIGEST"
+
+      - name: Verify manifests and write deployment summary
+        id: verify
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          VERSION_INSPECT=$(docker buildx imagetools inspect "$IMAGE:$VERSION")
+          SHA_INSPECT=$(docker buildx imagetools inspect "$IMAGE:sha-$SHA")
+          docker buildx imagetools inspect --raw "$IMAGE:$VERSION" > manifest.json
+          VERSION_DIGEST=$(awk '$1 == "Digest:" { print $2; exit }' <<< "$VERSION_INSPECT")
+          SHA_DIGEST=$(awk '$1 == "Digest:" { print $2; exit }' <<< "$SHA_INSPECT")
+
+          if [[ ! "$VERSION_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unable to resolve the version manifest digest"
+            exit 1
+          fi
+          if [ "$VERSION_DIGEST" != "$SHA_DIGEST" ]; then
+            echo "::error::Version and commit manifest digests do not match"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+
+          with open("manifest.json", "r", encoding="utf-8") as manifest_file:
+              manifest = json.load(manifest_file)
+
+          platforms = {
+              (item.get("platform") or {}).get("os", "") + "/" +
+              (item.get("platform") or {}).get("architecture", "")
+              for item in manifest.get("manifests", [])
+          }
+          required = {"linux/amd64", "linux/arm64"}
+          missing = sorted(required - platforms)
+          if missing:
+              raise SystemExit("Missing required manifest platforms: " + ", ".join(missing))
+          PY
+
+          DEPLOYMENT_REF="$IMAGE@$VERSION_DIGEST"
+          echo "deployment_ref=$DEPLOYMENT_REF" >> "$GITHUB_OUTPUT"
+          echo "digest=$VERSION_DIGEST" >> "$GITHUB_OUTPUT"
+
+          echo "### GHCR multi-arch release" >> "$GITHUB_STEP_SUMMARY"
+          echo "Version tag: $IMAGE:$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit tag: $IMAGE:sha-$SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Digest: $VERSION_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deploy with the immutable digest reference:" >> "$GITHUB_STEP_SUMMARY"
+          echo '```yaml' >> "$GITHUB_STEP_SUMMARY"
+          echo "image: $DEPLOYMENT_REF" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

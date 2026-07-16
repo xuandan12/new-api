@@ -41,6 +41,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/task/suno"
 	taskvertex "github.com/QuantumNous/new-api/relay/channel/task/vertex"
 	taskVidu "github.com/QuantumNous/new-api/relay/channel/task/vidu"
+	taskxai "github.com/QuantumNous/new-api/relay/channel/task/xai"
 	"github.com/QuantumNous/new-api/relay/channel/tencent"
 	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	"github.com/QuantumNous/new-api/relay/channel/volcengine"
@@ -162,7 +163,20 @@ func GetTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 			return &taskGemini.TaskAdaptor{}
 		case constant.ChannelTypeMiniMax:
 			return &hailuo.TaskAdaptor{}
+		case constant.ChannelTypeXai:
+			return &taskxai.TaskAdaptor{}
 		}
 	}
 	return nil
+}
+
+// GetTaskAdaptorForModel routes model-specific async protocols even when a
+// compatible upstream is configured as an OpenAI channel. The returned
+// platform is stored with the task so later polling uses the same adaptor.
+func GetTaskAdaptorForModel(platform constant.TaskPlatform, modelName string) (channel.TaskAdaptor, constant.TaskPlatform) {
+	if taskxai.IsVideoModel(modelName) {
+		xaiPlatform := constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeXai))
+		return &taskxai.TaskAdaptor{}, xaiPlatform
+	}
+	return GetTaskAdaptor(platform), platform
 }
